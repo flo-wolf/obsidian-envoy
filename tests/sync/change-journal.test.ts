@@ -146,6 +146,19 @@ describe("ChangeJournal", () => {
     expect(reloaded.list()).toEqual([]);
   });
 
+  it("still records edits to other notes while a sync writes its files", async () => {
+    const { store } = fakeStore();
+    const journal = new ChangeJournal({ vault: fakeVault().vault as any, stateStore: store, now: () => 1 });
+
+    await journal.suppress(async () => {
+      await journal.recordUpsert("synced.md");
+      await journal.recordUpsert("typing.md");
+      await journal.recordRename("synced.md", "renamed.md");
+    }, (path) => path === "synced.md");
+
+    expect(journal.list().map((entry) => entry.path)).toEqual(["renamed.md", "typing.md"]);
+  });
+
   it("suppresses plugin-generated writes", async () => {
     const { store } = fakeStore();
     const { vault } = fakeVault();

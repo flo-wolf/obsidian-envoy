@@ -84,7 +84,7 @@ describe("SyncManager", () => {
     );
   });
 
-  it("recovers a pending transaction before reading the GitLab branch", async () => {
+  it("recovers a pending transaction, then syncs as usual", async () => {
     const fixture = managerFixture({
       data: initializedData({
         pendingTransaction: pendingTransaction("committed-before-restart"),
@@ -97,9 +97,11 @@ describe("SyncManager", () => {
     });
 
     expect(fixture.events[0]).toBe("recover");
-    expect(fixture.gitlab.getBranch).not.toHaveBeenCalled();
+    expect(fixture.remoteDiff.discover).toHaveBeenCalledWith(
+      expect.objectContaining({ baseSha: "committed-before-restart", remoteSha: "remote-a" }),
+    );
     expect(fixture.gitlab.createCommit).not.toHaveBeenCalled();
-    expect((await fixture.store.load()).state.lastSyncedCommitSha).toBe("committed-before-restart");
+    expect((await fixture.store.load()).state.lastSyncedCommitSha).toBe("remote-a");
   });
 
   it("materializes remote-only changes and advances state without creating a commit", async () => {
@@ -118,7 +120,7 @@ describe("SyncManager", () => {
 
     expect(fixture.gitlab.createCommit).not.toHaveBeenCalled();
     expect(fixture.materializer.apply).toHaveBeenCalledWith([
-      { type: "write", path: "desktop.md", contentBase64: base64("desktop") },
+      { type: "write", path: "desktop.md", contentBase64: base64("desktop"), expectedBlobId: null },
     ]);
     expect((await fixture.store.load()).state).toMatchObject({
       lastSyncedCommitSha: "remote-a",
@@ -464,7 +466,9 @@ function managerFixture(options: {
     }),
     apply: vi.fn(async () => {
       events.push("apply");
+      return [];
     }),
+    changedSince: vi.fn(async () => []),
   };
   const branchHeads = [...(options.branchHeads ?? ["remote-a", "remote-a"])];
   const gitlab = {

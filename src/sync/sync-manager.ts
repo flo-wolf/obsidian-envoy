@@ -12,7 +12,8 @@ import type Logger from "../logger";
 import { isOutsideVault } from "./outside-vault";
 import { ChangeJournal } from "./change-journal";
 import { IgnoreMatcher } from "./ignore-matcher";
-import { LocalMaterializer } from "./local-materializer";
+import { finishSync } from "./finish-sync";
+import { decodeBase64, LocalMaterializer, syncedPaths } from "./local-materializer";
 import { LocalSnapshotService, type LocalSnapshotEntry, type VersionState } from "./local-snapshot";
 import { calculateGitBlobId, toBase64 } from "./conflict-resolver";
 import { DeviceSpecificPaths } from "./device-specific";
@@ -25,6 +26,7 @@ import type {
   GitLabSyncSettings,
   MaterializeOperation,
   PendingTransaction,
+  SkippedFile,
   PluginData,
   SyncHistoryEntry,
   TrackedFile,
@@ -122,11 +124,12 @@ interface JournalLike {
   list(): DirtyEntry[];
   recordUpsert?(path: string): Promise<void>;
   recordDelete?(path: string): Promise<void>;
-  suppress<T>(operation: () => Promise<T>): Promise<T>;
+  suppress<T>(operation: () => Promise<T>, matches?: (path: string) => boolean): Promise<T>;
 }
 
 interface MaterializerLike {
-  apply(operations: MaterializeOperation[]): Promise<void>;
+  apply(operations: MaterializeOperation[]): Promise<SkippedFile[]>;
+  changedSince(paths: string[], trackedFiles: Record<string, TrackedFile>): Promise<DirtyEntry[]>;
   recoverPendingTransaction(): Promise<boolean>;
 }
 
@@ -362,17 +365,9 @@ export class SyncManager {
   ): Promise<SyncResult> {
     try {
       this.setProgress(progress, "Checking GitLab…");
+      // Finish an interrupted sync first, then sync as usual: there may be edits
+      // it left alone, and newer changes on GitLab.
       const recovered = await this.recoverIfNeeded();
-      if (recovered) {
-        this.setProgress(progress, "Sync complete");
-        this.options.notice?.("Sync complete");
-        return {
-          status: "success",
-          trigger,
-          recovered: true,
-          message: "Recovered pending sync",
-        };
-      }
 
       const data = await this.options.stateStore.load();
       this.validateInitialized(data);
@@ -414,7 +409,7 @@ export class SyncManager {
         held: (result.held ?? []).map((note) => note.path),
         ...(result.changes ?? { pulled: [], pushed: [], merged: [], conflicts: [] }),
       });
-      return result;
+      return recovered ? { ...result, recovered } : result;
     } catch (error) {
       const message = errorMessage(error);
       await this.markError();
@@ -478,7 +473,11 @@ export class SyncManager {
         ignoreMatcher,
         input.trigger,
       );
-      const snapshotService = this.createLocalSnapshotService(input.client, ignoreMatcher);
+      const snapshotService = this.createLocalSnapshotService(
+        input.client,
+        ignoreMatcher,
+        data.state.mergeBases,
+      );
 
       this.setProgress(input.progress, "Saving local changes…");
       const holds = await this.applyHolds(
@@ -511,6 +510,25 @@ export class SyncManager {
         localSnapshots: holds.snapshots,
         now: this.nowDate(),
       });
+      const expected = new Map<string, string | null>();
+      const mergedContent = new Map<string, string>();
+      for (const snapshot of holds.snapshots) {
+        expected.set(snapshot.path, snapshot.local.bytes ? await calculateGitBlobId(snapshot.local.bytes) : null);
+        if (snapshot.local.bytes && plan.mergedPaths.includes(snapshot.path)) {
+          mergedContent.set(snapshot.path, toBase64(snapshot.local.bytes));
+        }
+      }
+      // What each file should still be when the sync gets to write it: the version
+      // read above, or the last synced one if no local change is known.
+      const withExpectedVersions = (operations: MaterializeOperation[]) =>
+        operations.map((operation) => ({
+          ...operation,
+          expectedBlobId: expected.has(operation.path)
+            ? expected.get(operation.path)
+            : (data.state.trackedFiles[operation.path]?.blobId ?? null),
+          ...(mergedContent.has(operation.path) && { expectedContentBase64: mergedContent.get(operation.path) }),
+        }));
+      plan.materializeWithoutCommit = withExpectedVersions(plan.materializeWithoutCommit);
 
       if (plan.actions.length === 0) {
         return {
@@ -552,12 +570,15 @@ export class SyncManager {
         deviceSpecific,
       );
       await this.rememberDeferred(holds.deferred);
-      const transaction = this.pendingTransaction(createdCommit.id, finalizedPlan);
+      const transaction = this.pendingTransaction(createdCommit.id, {
+        ...finalizedPlan,
+        materializeAfterCommit: withExpectedVersions(finalizedPlan.materializeAfterCommit),
+      });
       await this.persistPendingTransaction(transaction);
 
       this.setProgress(input.progress, "Updating local vault…");
-      await this.getMaterializer().apply(transaction.materializeOperations);
-      await this.finalizeTransaction(transaction, holds.deferred);
+      const skipped = await this.getMaterializer().apply(transaction.materializeOperations);
+      await this.finish(transaction, holds.deferred, skipped);
       this.setProgress(input.progress, "Sync complete");
 
       return {
@@ -648,21 +669,19 @@ export class SyncManager {
     progress?: ProgressNotice,
   ): Promise<SyncResult> {
     this.setProgress(progress, "Updating local vault…");
-    await this.getJournal().suppress(async () => {
-      await this.getMaterializer().apply(plan.materializeWithoutCommit);
-    });
-    await this.options.stateStore.update((data) => {
-      data.state.lastSyncedCommitSha = remoteSha;
-      data.state.trackedFiles = cloneTrackedFiles(plan.nextTrackedFiles);
-      for (const path of plan.acknowledgedDirtyPaths) {
-        delete data.state.dirtyEntries[normalizePath(path)];
-      }
-      data.state.pendingTransaction = null;
-      data.state.deferredPaths = [...deferredPaths];
-      data.state.conflicts = [...(data.state.conflicts ?? []), ...plan.conflictRecords];
-      data.state.lastSyncAt = this.now();
-      data.state.lastSyncResult = plan.conflictPaths.length > 0 ? "conflict" : "success";
-    });
+    const skipped = await this.getMaterializer().apply(plan.materializeWithoutCommit);
+    await this.finish(
+      {
+        committedSha: remoteSha,
+        materializeOperations: plan.materializeWithoutCommit,
+        nextTrackedFiles: plan.nextTrackedFiles,
+        acknowledgedDirtyPaths: plan.acknowledgedDirtyPaths,
+        conflictPaths: plan.conflictPaths,
+        conflicts: plan.conflictRecords,
+      },
+      deferredPaths,
+      skipped,
+    );
     this.setProgress(progress, "Sync complete");
     return {
       status: plan.conflictPaths.length > 0 ? "conflict" : "success",
@@ -697,18 +716,25 @@ export class SyncManager {
     });
   }
 
-  private async finalizeTransaction(transaction: PendingTransaction, deferredPaths: string[]): Promise<void> {
+  private async finish(
+    sync: Omit<PendingTransaction, "transactionId" | "createdAt">,
+    deferredPaths: string[],
+    skipped: SkippedFile[],
+  ): Promise<void> {
+    // An edit made while its note was syncing isn't in what was just recorded.
+    const changed = await this.getMaterializer().changedSince(syncedPaths(sync, skipped), sync.nextTrackedFiles);
     await this.options.stateStore.update((data) => {
-      data.state.lastSyncedCommitSha = transaction.committedSha;
-      data.state.trackedFiles = cloneTrackedFiles(transaction.nextTrackedFiles);
-      for (const path of transaction.acknowledgedDirtyPaths) {
-        delete data.state.dirtyEntries[normalizePath(path)];
-      }
-      data.state.pendingTransaction = null;
-      data.state.deferredPaths = [...deferredPaths];
-      data.state.conflicts = [...(data.state.conflicts ?? []), ...(transaction.conflicts ?? [])];
-      data.state.lastSyncAt = this.now();
-      data.state.lastSyncResult = transaction.conflictPaths.length > 0 ? "conflict" : "success";
+      finishSync(data.state, {
+        commitSha: sync.committedSha,
+        nextTrackedFiles: sync.nextTrackedFiles,
+        acknowledgedDirtyPaths: sync.acknowledgedDirtyPaths,
+        hasConflicts: sync.conflictPaths.length > 0,
+        conflicts: sync.conflicts ?? [],
+        deferredPaths,
+        skipped,
+        changed,
+        now: this.now(),
+      });
     });
   }
 
@@ -1009,6 +1035,7 @@ export class SyncManager {
   private createLocalSnapshotService(
     client: GitLabClientLike,
     ignoreMatcher: IgnoreMatcherLike,
+    mergeBases: Record<string, string> = {},
   ): LocalSnapshotLike {
     if (this.options.createLocalSnapshotService) {
       return this.options.createLocalSnapshotService(client, ignoreMatcher);
@@ -1018,7 +1045,8 @@ export class SyncManager {
     }
     return new LocalSnapshotService(
       this.options.vault,
-      (blobId) => client.getRawBlob(blobId),
+      async (blobId) =>
+        mergeBases[blobId] === undefined ? await client.getRawBlob(blobId) : decodeBase64(mergeBases[blobId]),
       (path, trackedFiles) => ignoreMatcher.isIgnored(path, trackedFiles),
     );
   }

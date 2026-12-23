@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { calculateGitBlobId } from "../../src/sync/conflict-resolver";
 import { StateStore } from "../../src/sync/state-store";
 import { LocalMaterializer } from "../../src/sync/local-materializer";
 import type { MaterializeOperation, PendingTransaction, PluginData } from "../../src/sync/types";
@@ -61,6 +62,11 @@ function fakeVault(initialFiles: Record<string, Uint8Array> = {}) {
 
   const adapter = {
     exists: vi.fn(async (path: string) => files.has(path) || folders.has(path)),
+    readBinary: vi.fn(async (path: string) => {
+      const value = files.get(path);
+      if (value === undefined) throw new Error(`missing: ${path}`);
+      return arrayBuffer(value);
+    }),
     mkdir: vi.fn(async (path: string) => {
       calls.push(["mkdir", path]);
       folders.add(path);
@@ -316,7 +322,7 @@ describe("LocalMaterializer", () => {
 
     await expect(fixture.materializer.apply([
       { type: "delete", path: "notes/note.md" },
-    ])).resolves.toBeUndefined();
+    ])).resolves.toEqual([]);
 
     expect(fixture.exists("notes/note.md")).toBe(false);
   });
@@ -335,9 +341,9 @@ describe("LocalMaterializer", () => {
   });
 
   it("recovers a pending transaction by reapplying operations before finalizing state", async () => {
-    const pending = pendingTransaction();
+    const pending = await pendingTransaction();
     const fixture = materializer({
-      initialFiles: { "old.md": bytes("partially stale") },
+      initialFiles: { "old.md": bytes("old") },
       initialData: {
         state: {
           initialized: true,
@@ -347,7 +353,7 @@ describe("LocalMaterializer", () => {
             "old.md": { path: "old.md", operation: "delete", recordedAt: 2 },
             "other.md": { path: "other.md", operation: "upsert", recordedAt: 3 },
           },
-          trackedFiles: { "old.md": { blobId: "old", mode: "100644", size: 3 } },
+          trackedFiles: { "old.md": { blobId: await calculateGitBlobId(bytes("old")), mode: "100644", size: 3 } },
           pendingTransaction: pending,
         },
       },
@@ -371,7 +377,7 @@ describe("LocalMaterializer", () => {
   });
 
   it("finalizes recovery when local operations had already applied before restart", async () => {
-    const pending = pendingTransaction();
+    const pending = await pendingTransaction();
     const fixture = materializer({
       initialFiles: { "note.md": bytes("remote") },
       initialData: {
@@ -399,7 +405,7 @@ describe("LocalMaterializer", () => {
 
   it("finishes a sync that got stuck on a file from outside the vault", async () => {
     const outside = "file:C:/Users/me/outside.md";
-    const pending = pendingTransaction();
+    const pending = await pendingTransaction();
     const fixture = materializer({
       initialData: { state: {
         initialized: true,
@@ -445,6 +451,31 @@ describe("LocalMaterializer", () => {
     expect(fixture.vault.adapter.remove).not.toHaveBeenCalled();
   });
 
+  it("leaves a file alone that isn't the version the sync was planned with", async () => {
+    const planned = await calculateGitBlobId(bytes("planned"));
+    const fixture = materializer({
+      initialFiles: { "edited.md": bytes("edited"), "same.md": bytes("planned"), "new.md": bytes("created here") },
+    });
+
+    const skipped = await fixture.materializer.apply([
+      { type: "write", path: "edited.md", contentBase64: base64("remote"), expectedBlobId: planned },
+      { type: "write", path: "same.md", contentBase64: base64("remote"), expectedBlobId: planned },
+      { type: "write", path: "new.md", contentBase64: base64("remote"), expectedBlobId: null },
+      { type: "delete", path: "gone.md", expectedBlobId: planned },
+      { type: "write", path: "removed.md", contentBase64: base64("remote"), expectedBlobId: planned },
+    ]);
+
+    expect(skipped.map(({ entry, baseBlobId }) => [entry.path, entry.operation, baseBlobId])).toEqual([
+      ["edited.md", "upsert", planned],
+      ["new.md", "upsert", null],
+      ["removed.md", "delete", planned],
+    ]);
+    expect(fixture.read("edited.md")).toEqual(bytes("edited"));
+    expect(fixture.read("same.md")).toEqual(bytes("remote"));
+    expect(fixture.read("new.md")).toEqual(bytes("created here"));
+    expect(fixture.exists("removed.md")).toBe(false);
+  });
+
   it("reports no recovery work when there is no pending transaction", async () => {
     const fixture = materializer({});
 
@@ -454,7 +485,7 @@ describe("LocalMaterializer", () => {
   });
 });
 
-function pendingTransaction(): PendingTransaction {
+async function pendingTransaction(): Promise<PendingTransaction> {
   return {
     transactionId: "tx-1",
     committedSha: "commit-sha",
@@ -463,7 +494,7 @@ function pendingTransaction(): PendingTransaction {
       { type: "delete", path: "old.md" },
     ],
     nextTrackedFiles: {
-      "note.md": { blobId: "remote-blob", mode: "100644", size: 6 },
+      "note.md": { blobId: await calculateGitBlobId(bytes("remote")), mode: "100644", size: 6 },
     },
     acknowledgedDirtyPaths: ["note.md", "old.md"],
     conflictPaths: [],

@@ -179,6 +179,7 @@ for when you want an exhaustive local rescan.
 
 **Crash-safe.** Sync runs as a transaction. If a remote commit succeeds but writing files locally is
 interrupted, the next sync detects the pending transaction and finishes it.
+Notes you edited in the meantime are left alone, and your edits are merged like any other change.
 
 **Local-only sync state.** The tracked-file index, base commit, and journal live on the device and
 are never committed, so the repository stays clean and devices never fight over metadata.

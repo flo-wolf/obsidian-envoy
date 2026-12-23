@@ -204,6 +204,7 @@ describe("GitLab sync integration", () => {
         apply: async () => {
           throw new Error("terminated during materialization");
         },
+        changedSince: async () => [],
       },
     });
 
@@ -222,6 +223,207 @@ describe("GitLab sync integration", () => {
     expect(state.pendingTransaction).toBeNull();
     expect(state.lastSyncedCommitSha).toBe(setup.server.head);
     await expectNoMetadata(setup);
+  });
+
+  describe("edits made around an interrupted sync", () => {
+    const auto = (setup: Fixture) => ({ settings: { ...setup.settings, conflictStrategy: "auto-remote" as const } });
+
+    /** Syncs `path` changed on both sides, stopping after the commit, before anything is written here. */
+    async function interrupted(setup: Fixture, overrides: Parameters<Fixture["manager"]>[0] = {}) {
+      const result = await setup
+        .manager({
+          ...auto(setup),
+          ...overrides,
+          materializer: {
+            apply: async () => {
+              throw new Error("app closed");
+            },
+            changedSince: async () => [],
+            recoverPendingTransaction: async () => false,
+          },
+        })
+        .sync("manual");
+      expect(result).toMatchObject({ status: "error", message: "app closed" });
+      expect((await setup.store.load()).state.pendingTransaction).not.toBeNull();
+    }
+
+    async function interruptedMerge() {
+      const setup = await initializedFixture({ "list.md": "a\nb\nc\nd\ne\n" });
+      await setup.server.desktopCommit({ "list.md": "a\nb\nc\nd\ne\nremote\n" });
+      await setup.writeDirty("list.md", "local\na\nb\nc\nd\ne\n");
+      await interrupted(setup);
+      return setup;
+    }
+
+    it("merges an edit made before the retry, and syncs in the same go", async () => {
+      const setup = await interruptedMerge();
+      await setup.writeDirty("list.md", "local\na\nb\nEDIT\nc\nd\ne\n");
+      await setup.server.desktopCommit({ "other.md": "new elsewhere" });
+
+      const result = await setup.manager(auto(setup)).sync("manual");
+
+      expect(result).toMatchObject({ status: "success", recovered: true });
+      const merged = "local\na\nb\nEDIT\nc\nd\ne\nremote\n";
+      expect(setup.vault.text("list.md")).toBe(merged);
+      expect(setup.server.fileText("list.md")).toBe(merged);
+      expect(setup.vault.text("other.md")).toBe("new elsewhere");
+      const { state } = await setup.store.load();
+      expect(state).toMatchObject({ pendingTransaction: null, dirtyEntries: {}, deferredPaths: [], conflicts: [], mergeBases: {} });
+    });
+
+    it("keeps both versions of a merged note if the sync was interrupted on 0.1.20 or older", async () => {
+      const setup = await interruptedMerge();
+      await setup.store.update((data) => {
+        for (const operation of data.state.pendingTransaction!.materializeOperations) {
+          delete operation.expectedBlobId;
+          delete operation.expectedContentBase64;
+        }
+      });
+      const edited = "local\na\nb\nEDIT\nc\nd\ne\n";
+      await setup.writeDirty("list.md", edited);
+
+      const result = await setup.manager(auto(setup)).sync("manual");
+
+      expect(result.status).toBe("conflict");
+      const { conflicts } = (await setup.store.load()).state;
+      expect(setup.vault.text("list.md")).toBe("local\na\nb\nc\nd\ne\nremote\n");
+      expect(setup.vault.text(conflicts![0].copyPath)).toBe(edited);
+    });
+
+    it("rewrites a note whose writing was cut off", async () => {
+      const setup = await interruptedMerge();
+      await setup.vault.write("list.md", "local\na\nb");
+
+      await setup.manager(auto(setup)).sync("manual");
+
+      expect(setup.vault.text("list.md")).toBe("local\na\nb\nc\nd\ne\nremote\n");
+      expect(setup.server.fileText("list.md")).toBe("local\na\nb\nc\nd\ne\nremote\n");
+    });
+
+    it("notices an edit made while Obsidian was closed", async () => {
+      const setup = await interruptedMerge();
+      await setup.vault.write("list.md", "local\na\nb\nEDIT\nc\nd\ne\n");
+
+      await setup.manager(auto(setup)).sync("manual");
+
+      expect(setup.server.fileText("list.md")).toBe("local\na\nb\nEDIT\nc\nd\ne\nremote\n");
+    });
+
+    async function interruptedConflict() {
+      const setup = await initializedFixture({ "domains.md": "one.com\n" });
+      await setup.server.desktopCommit({ "domains.md": "remote.com\n" });
+      await setup.writeDirty("domains.md", "local.com\n");
+      await interrupted(setup);
+      return setup;
+    }
+
+    it("adds a line written after a conflict to the note, and still shows the conflict", async () => {
+      const setup = await interruptedConflict();
+      await setup.writeDirty("domains.md", "local.com\nadded.com\n");
+
+      await setup.manager(auto(setup)).sync("manual");
+
+      const { conflicts } = (await setup.store.load()).state;
+      expect(conflicts).toHaveLength(1);
+      expect(setup.vault.text("domains.md")).toBe("remote.com\nadded.com\n");
+      expect(setup.server.fileText("domains.md")).toBe("remote.com\nadded.com\n");
+      expect(setup.vault.text(conflicts![0].copyPath)).toBe("local.com\n");
+    });
+
+    it("keeps every version when the edit overlaps a conflict", async () => {
+      const setup = await interruptedConflict();
+      await setup.writeDirty("domains.md", "edited.com\n");
+
+      const result = await setup.manager(auto(setup)).sync("manual");
+
+      expect(result.status).toBe("conflict");
+      const { conflicts } = (await setup.store.load()).state;
+      expect(setup.vault.text("domains.md")).toBe("remote.com\n");
+      expect(conflicts!.map(({ copyPath }) => setup.vault.text(copyPath))).toEqual(["local.com\n", "edited.com\n"]);
+      expect(conflicts!.map(({ copyPath }) => setup.server.fileText(copyPath))).toEqual(["local.com\n", "edited.com\n"]);
+    });
+
+    it("finishes without new conflicts when nothing was edited", async () => {
+      const setup = await initializedFixture({ "domains.md": "one.com\n" });
+      await setup.server.desktopCommit({ "domains.md": "remote.com\n" });
+      await setup.writeDirty("domains.md", "local.com\n");
+      await interrupted(setup);
+      const commits = setup.server.commitActions.length;
+
+      // Also for a sync interrupted on a version that didn't store what it expected.
+      await setup.store.update((data) => {
+        for (const operation of data.state.pendingTransaction!.materializeOperations) {
+          delete operation.expectedBlobId;
+        }
+      });
+      await setup.manager(auto(setup)).sync("manual");
+
+      expect(setup.server.commitActions.length).toBe(commits);
+      const { state } = await setup.store.load();
+      expect(state.conflicts).toHaveLength(1);
+      expect(state).toMatchObject({ dirtyEntries: {}, deferredPaths: [] });
+      expect(setup.vault.text("domains.md")).toBe("remote.com\n");
+    });
+
+    it("doesn't bring back or lose a note deleted before the retry without a trace", async () => {
+      const setup = await interruptedMerge();
+      await setup.deleteDirty("list.md");
+
+      const result = await setup.manager(auto(setup)).sync("manual");
+
+      expect(result.status).toBe("conflict");
+      expect(setup.vault.text("list.md")).toContain("remote");
+      expect(setup.server.paths().some((path) => path.includes("deletion conflict"))).toBe(true);
+    });
+
+    it("never overwrites or uploads a note unlocked before the retry", async () => {
+      const setup = await initializedFixture({ "diary.md": lockedNote("v1"), "note.md": "v1" });
+      await setup.server.desktopCommit({ "diary.md": lockedNote("elsewhere") });
+      await setup.writeDirty("note.md", "v2");
+      await interrupted(setup);
+      const enclave = new FakeEnclave(setup);
+      await enclave.unlock("diary.md", "SECRET diary text", lockedNote("v1"));
+
+      await setup.manager({ ...auto(setup), uploadGuard: enclave.guard() }).sync("manual");
+
+      expect(setup.vault.text("diary.md")).toBe("SECRET diary text");
+      expectNoPlainTextUploaded(setup, ["SECRET diary text"]);
+
+      await enclave.lock("diary.md");
+      await setup.manager({ ...auto(setup), uploadGuard: enclave.guard() }).sync("manual");
+      expect(setup.vault.text("diary.md")).toBe(lockedNote("elsewhere"));
+    });
+
+    it("doesn't replace a local edit Envoy missed with a remote change", async () => {
+      const setup = await initializedFixture({ "note.md": "a\nb\nc\nd\n" });
+      await setup.vault.write("note.md", "MISSED\na\nb\nc\nd\n");
+      await setup.server.desktopCommit({ "note.md": "a\nb\nc\nd\nremote\n" });
+
+      await setup.manager(auto(setup)).sync("manual");
+      expect(setup.vault.text("note.md")).toBe("MISSED\na\nb\nc\nd\n");
+
+      await setup.manager(auto(setup)).sync("manual");
+      expect(setup.vault.text("note.md")).toBe("MISSED\na\nb\nc\nd\nremote\n");
+      expect(setup.server.fileText("note.md")).toBe("MISSED\na\nb\nc\nd\nremote\n");
+    });
+
+    it("uploads an edit typed while the note's previous version was uploading", async () => {
+      const setup = await initializedFixture({ "note.md": "v1" });
+      await setup.writeDirty("note.md", "v2");
+      const client = new GitLabClient(setup.settings, setup.server.token);
+      const createCommit = client.createCommit.bind(client);
+      client.createCommit = async (input) => {
+        const commit = await createCommit(input);
+        await setup.writeDirty("note.md", "v3");
+        return commit;
+      };
+
+      await setup.manager({ createGitLabClient: () => client }).sync("manual");
+      expect(setup.server.fileText("note.md")).toBe("v2");
+
+      await setup.manager().sync("manual");
+      expect(setup.server.fileText("note.md")).toBe("v3");
+    });
   });
 
   it("full audit discovers a missed external local edit", async () => {
@@ -259,7 +461,9 @@ describe("GitLab sync integration", () => {
     expect(result.status).toBe("success");
     expect((await setup.store.load()).state.lastSyncAt).toBe(123_456);
     expect(elapsedMs).toBeGreaterThanOrEqual(0);
-    expect(setup.vault.readBinaryPaths).toEqual(["notes/0042.md"]);
+    // Only the files this sync is about, some again to check for edits made meanwhile.
+    expect([...new Set(setup.vault.readBinaryPaths)].sort()).toEqual(["notes/0042.md", "remote-a.md", "remote-b.md"]);
+    expect(setup.vault.readBinaryPaths.length).toBeLessThan(10);
     expect(setup.journal.recorded).toEqual([]);
     expect(setup.server.requests.some((request) => request.url.includes("/repository/compare"))).toBe(true);
     expect(setup.server.requests.some((request) => request.url.includes("/repository/tree"))).toBe(false);

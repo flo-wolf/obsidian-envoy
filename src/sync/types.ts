@@ -64,6 +64,21 @@ export interface MaterializeOperation {
   type: "write" | "delete";
   path: string;
   contentBase64?: string;
+  /**
+   * Git blob id of the local version the sync was planned with, or null if there
+   * was no file. A file that differs was edited since and isn't touched.
+   */
+  expectedBlobId?: string | null;
+  /** That version's content, if GitLab doesn't have it: it was merged before uploading. */
+  expectedContentBase64?: string;
+}
+
+/** A file a sync left alone because it was edited after the sync was planned. */
+export interface SkippedFile {
+  entry: DirtyEntry;
+  /** The version the edit and the sync's change both started from, or null if there was no file. */
+  baseBlobId: string | null;
+  baseContentBase64?: string;
 }
 
 export interface PendingTransaction {
@@ -92,6 +107,8 @@ export interface LocalSyncState {
    * (open in plain text here). Looked at again on every sync until applied.
    */
   deferredPaths?: string[];
+  /** Content of base versions in `trackedFiles` that GitLab doesn't have, by blob id. */
+  mergeBases?: Record<string, string>;
   /** Conflicts waiting to be resolved in the conflict window. */
   conflicts?: ConflictRecord[];
   /**

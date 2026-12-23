@@ -1,13 +1,22 @@
 import { normalizePath } from "obsidian";
 import type Logger from "../logger";
+import { calculateGitBlobId as blobId } from "./conflict-resolver";
+import { finishSync } from "./finish-sync";
 import { isOutsideVault } from "./outside-vault";
 import type { StateStore } from "./state-store";
-import type { MaterializeOperation } from "./types";
+import type { DirtyEntry, MaterializeOperation, PendingTransaction, SkippedFile, TrackedFile } from "./types";
+
+/** A blob id no file has. */
+const UNKNOWN_VERSION = "0".repeat(40);
+
+/** The temporary files write() renames into place. */
+const TEMP_FILE_RE = /\.envoy-[a-z0-9]+\.tmp$/;
 
 interface MaterializerVault {
   configDir: string;
   adapter: {
     exists(path: string): Promise<boolean>;
+    readBinary(path: string): Promise<ArrayBuffer>;
     mkdir(path: string): Promise<void>;
     writeBinary(path: string, data: ArrayBuffer): Promise<void>;
     remove(path: string): Promise<void>;
@@ -18,7 +27,7 @@ interface MaterializerVault {
 }
 
 interface MaterializerJournal {
-  suppress<T>(operation: () => Promise<T>): Promise<T>;
+  suppress<T>(operation: () => Promise<T>, matches?: (path: string) => boolean): Promise<T>;
 }
 
 export interface LocalMaterializerOptions {
@@ -39,18 +48,61 @@ export class LocalMaterializer {
     this.now = options.now ?? Date.now;
   }
 
-  async apply(operations: MaterializeOperation[]): Promise<void> {
+  /**
+   * Writes a sync's changes to the vault. A file that isn't the version the sync
+   * was planned with was edited since: it's left alone and returned, so the next
+   * sync can merge the edit.
+   */
+  async apply(operations: MaterializeOperation[]): Promise<SkippedFile[]> {
+    const skipped: SkippedFile[] = [];
+    const applied: MaterializeOperation[] = [];
+    const paths = new Set(operations.map((operation) => normalizePath(operation.path)));
+    // Only the sync's own writes go unrecorded; other notes may be edited meanwhile.
+    const isOwnWrite = (path: string) => paths.has(path) || TEMP_FILE_RE.test(path);
+
     await this.options.journal.suppress(async () => {
       for (const operation of operations) {
         await this.assertMaterializable(operation.path);
+        const local = await this.localVersion(operation.path);
+        const target = operation.type === "write" ? await blobId(operationBytes(operation)) : null;
+        if (local.blobId === target) {
+          applied.push(operation);
+          continue;
+        }
+        if (
+          operation.expectedBlobId !== undefined &&
+          local.blobId !== operation.expectedBlobId &&
+          !isUnfinishedWrite(local.bytes, operation)
+        ) {
+          skipped.push({
+            entry: this.dirtyEntry(operation.path, local.blobId),
+            baseBlobId: operation.expectedBlobId,
+            baseContentBase64: operation.expectedContentBase64,
+          });
+          continue;
+        }
         if (operation.type === "write") {
           await this.write(operation);
         } else {
           await this.delete(operation.path);
         }
+        applied.push(operation);
       }
-      await this.pruneEmptyParents(operations);
-    });
+      await this.pruneEmptyParents(applied);
+    }, isOwnWrite);
+    return skipped;
+  }
+
+  /** The files among `paths` that differ from the version `trackedFiles` has for them. */
+  async changedSince(paths: string[], trackedFiles: Record<string, TrackedFile>): Promise<DirtyEntry[]> {
+    const changed: DirtyEntry[] = [];
+    for (const path of new Set(paths.map((entry) => normalizePath(entry)))) {
+      const local = await this.localVersion(path);
+      if (local.blobId !== (trackedFiles[path]?.blobId ?? null)) {
+        changed.push(this.dirtyEntry(path, local.blobId));
+      }
+    }
+    return changed;
   }
 
   async recoverPendingTransaction(): Promise<boolean> {
@@ -60,34 +112,84 @@ export class LocalMaterializer {
       return false;
     }
 
-    await this.apply(pending.materializeOperations);
+    const operations = await this.withExpectedVersions(pending, data.state.trackedFiles);
+    const skipped = await this.apply(operations);
+    const changed = await this.changedSince(syncedPaths(pending, skipped), pending.nextTrackedFiles);
     await this.options.stateStore.update((nextData) => {
       const transaction = nextData.state.pendingTransaction;
       if (transaction === null) {
         return;
       }
 
-      nextData.state.lastSyncedCommitSha = transaction.committedSha;
-      nextData.state.trackedFiles = cloneTrackedFiles(transaction.nextTrackedFiles);
-      for (const path of transaction.acknowledgedDirtyPaths) {
-        delete nextData.state.dirtyEntries[normalizePath(path)];
-      }
-      nextData.state.conflicts = [...(nextData.state.conflicts ?? []), ...(transaction.conflicts ?? [])];
-      nextData.state.pendingTransaction = null;
-      nextData.state.lastSyncAt = this.now();
-      nextData.state.lastSyncResult = transaction.conflictPaths.length > 0 ? "conflict" : "success";
+      finishSync(nextData.state, {
+        commitSha: transaction.committedSha,
+        nextTrackedFiles: transaction.nextTrackedFiles,
+        acknowledgedDirtyPaths: transaction.acknowledgedDirtyPaths,
+        hasConflicts: transaction.conflictPaths.length > 0,
+        conflicts: transaction.conflicts ?? [],
+        deferredPaths: nextData.state.deferredPaths ?? [],
+        skipped,
+        changed,
+        now: this.now(),
+      });
     });
 
     return true;
   }
 
-  private async write(operation: MaterializeOperation): Promise<void> {
-    if (operation.contentBase64 === undefined) {
-      throw new Error(`Write operation for ${operation.path} is missing contentBase64`);
+  /**
+   * Versions up to 0.1.20 didn't store which local version a sync was planned
+   * with. For those, only a file that is still the last synced version, or whose
+   * content is safe in one of the sync's conflict copies, may be replaced. A file
+   * with local changes of unknown age is skipped with a base GitLab doesn't have,
+   * so the next sync keeps both versions instead of merging on a wrong one.
+   */
+  private async withExpectedVersions(
+    pending: PendingTransaction,
+    trackedFiles: Record<string, TrackedFile>,
+  ): Promise<MaterializeOperation[]> {
+    const copies = new Set<string>();
+    for (const operation of pending.materializeOperations) {
+      if (operation.type === "write" && pending.conflictPaths.includes(operation.path)) {
+        copies.add(await blobId(operationBytes(operation)));
+      }
     }
+    const operations: MaterializeOperation[] = [];
+    for (const operation of pending.materializeOperations) {
+      if (operation.expectedBlobId !== undefined) {
+        operations.push(operation);
+        continue;
+      }
+      const local = (await this.localVersion(operation.path)).blobId;
+      const isSafe = local !== null && copies.has(local);
+      const synced = trackedFiles[normalizePath(operation.path)]?.blobId ?? null;
+      const wasChanged = pending.acknowledgedDirtyPaths.includes(operation.path);
+      const expected = isSafe ? local : wasChanged && local !== synced ? UNKNOWN_VERSION : synced;
+      operations.push({ ...operation, expectedBlobId: expected });
+    }
+    return operations;
+  }
 
+  private async localVersion(path: string): Promise<{ bytes: Uint8Array | null; blobId: string | null }> {
+    const normalized = normalizePath(path);
+    if (!(await this.options.vault.adapter.exists(normalized))) {
+      return { bytes: null, blobId: null };
+    }
+    const bytes = new Uint8Array(await this.options.vault.adapter.readBinary(normalized));
+    return { bytes, blobId: await blobId(bytes) };
+  }
+
+  private dirtyEntry(path: string, localBlobId: string | null): DirtyEntry {
+    return {
+      path: normalizePath(path),
+      operation: localBlobId === null ? "delete" : "upsert",
+      recordedAt: this.now(),
+    };
+  }
+
+  private async write(operation: MaterializeOperation): Promise<void> {
     const path = normalizePath(operation.path);
-    const bytes = decodeBase64(operation.contentBase64);
+    const bytes = operationBytes(operation).buffer as ArrayBuffer;
     await this.ensureParentFolders(path);
 
     if (this.options.vault.adapter.rename === undefined) {
@@ -219,6 +321,36 @@ export class LocalMaterializer {
   }
 }
 
+/** The paths a finished sync settled: uploaded or written, but not skipped. */
+export function syncedPaths(
+  sync: Pick<PendingTransaction, "materializeOperations" | "acknowledgedDirtyPaths">,
+  skipped: SkippedFile[],
+): string[] {
+  const skippedPaths = new Set(skipped.map(({ entry }) => entry.path));
+  return [...sync.acknowledgedDirtyPaths, ...sync.materializeOperations.map((operation) => operation.path)]
+    .map((path) => normalizePath(path))
+    .filter((path) => !skippedPaths.has(path));
+}
+
+function operationBytes(operation: MaterializeOperation): Uint8Array {
+  if (operation.contentBase64 === undefined) {
+    throw new Error(`Write operation for ${operation.path} is missing contentBase64`);
+  }
+  return new Uint8Array(decodeBase64(operation.contentBase64));
+}
+
+/**
+ * Whether the file is only the beginning of what the operation writes, as when
+ * the app was closed in the middle of writing it. Nothing in it can get lost.
+ */
+function isUnfinishedWrite(local: Uint8Array | null, operation: MaterializeOperation): boolean {
+  if (local === null || operation.type !== "write") {
+    return false;
+  }
+  const target = operationBytes(operation);
+  return local.byteLength < target.byteLength && local.every((byte, index) => byte === target[index]);
+}
+
 function parentPath(path: string): string {
   const slash = path.lastIndexOf("/");
   return slash === -1 ? "" : path.slice(0, slash);
@@ -232,7 +364,7 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function decodeBase64(contentBase64: string): ArrayBuffer {
+export function decodeBase64(contentBase64: string): ArrayBuffer {
   const binary = atob(contentBase64);
   const bytes = new Uint8Array(binary.length);
   for (let index = 0; index < binary.length; index += 1) {
@@ -244,12 +376,4 @@ function decodeBase64(contentBase64: string): ArrayBuffer {
 function isMetadataPath(path: string): boolean {
   return path.endsWith("github-sync-metadata.json") ||
     path.endsWith("gitlab-sync-metadata.json");
-}
-
-function cloneTrackedFiles<T extends Record<string, { blobId: string; mode: string; size: number }>>(
-  trackedFiles: T,
-): T {
-  return Object.fromEntries(
-    Object.entries(trackedFiles).map(([path, file]) => [path, { ...file }]),
-  ) as T;
 }

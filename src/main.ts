@@ -102,8 +102,8 @@ export default class GitLabGitlessSyncPlugin extends Plugin {
       void this.warnAboutObsidianSync();
       void this.refreshConflicts();
 
-      const recovered = await this.syncManager.recoverIfNeeded();
-      if (!recovered && this.settings.syncOnStartup && this.pluginData.state.initialized) {
+      await this.syncManager.recoverIfNeeded();
+      if (this.settings.syncOnStartup && this.pluginData.state.initialized) {
         await this.sync("startup");
       }
     });

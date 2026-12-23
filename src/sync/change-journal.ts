@@ -24,7 +24,7 @@ export interface ChangeJournalOptions {
 export class ChangeJournal {
   private readonly pluginId: string;
   private readonly now: () => number;
-  private suppressDepth = 0;
+  private readonly suppressions = new Set<(path: string) => boolean>();
   private started = false;
   private pendingWrite: Promise<void> = Promise.resolve();
   private entries: Record<string, DirtyEntry> = {};
@@ -67,12 +67,15 @@ export class ChangeJournal {
     await this.refreshEntries();
   }
 
-  async suppress<T>(operation: () => Promise<T>): Promise<T> {
-    this.suppressDepth += 1;
+  /** Runs `operation` without recording changes to the paths `matches` accepts (by default all). */
+  async suppress<T>(operation: () => Promise<T>, matches: (path: string) => boolean = () => true): Promise<T> {
+    // A new function each time, so two overlapping calls never share an entry.
+    const suppression = (path: string) => matches(path);
+    this.suppressions.add(suppression);
     try {
       return await operation();
     } finally {
-      this.suppressDepth -= 1;
+      this.suppressions.delete(suppression);
     }
   }
 
@@ -87,20 +90,19 @@ export class ChangeJournal {
   async recordRename(oldPath: string, newPath: string): Promise<void> {
     const normalizedOldPath = normalizePath(oldPath);
     const normalizedNewPath = normalizePath(newPath);
-    if (
-      this.suppressDepth > 0 ||
-      (this.isHardExcluded(normalizedOldPath) && this.isHardExcluded(normalizedNewPath))
-    ) {
+    const skipOld = this.isSuppressed(normalizedOldPath) || this.isHardExcluded(normalizedOldPath);
+    const skipNew = this.isSuppressed(normalizedNewPath) || this.isHardExcluded(normalizedNewPath);
+    if (skipOld && skipNew) {
       return;
     }
 
     this.pendingWrite = this.pendingWrite
       .then(() =>
         this.options.stateStore.update((data) => {
-          if (!this.isHardExcluded(normalizedOldPath)) {
+          if (!skipOld) {
             applyDirtyEntry(data.state, normalizedOldPath, "delete", this.now());
           }
-          if (!this.isHardExcluded(normalizedNewPath)) {
+          if (!skipNew) {
             applyDirtyEntry(data.state, normalizedNewPath, "upsert", this.now());
           }
           this.entries = { ...data.state.dirtyEntries };
@@ -126,7 +128,7 @@ export class ChangeJournal {
 
   private async record(path: string, operation: "upsert" | "delete"): Promise<void> {
     const normalized = normalizePath(path);
-    if (this.suppressDepth > 0 || this.isHardExcluded(normalized)) {
+    if (this.isSuppressed(normalized) || this.isHardExcluded(normalized)) {
       return;
     }
 
@@ -144,6 +146,10 @@ export class ChangeJournal {
   private async refreshEntries(): Promise<void> {
     const data = await this.options.stateStore.load();
     this.entries = { ...data.state.dirtyEntries };
+  }
+
+  private isSuppressed(path: string): boolean {
+    return [...this.suppressions].some((matches) => matches(path));
   }
 
   private isHardExcluded(path: string): boolean {
