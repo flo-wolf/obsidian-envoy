@@ -465,6 +465,146 @@ describe("BootstrapService", () => {
     });
   });
 
+  describe("on low-memory devices", () => {
+    async function lowMemory(options: {
+      remote: Record<string, string>;
+      localFiles?: Record<string, Uint8Array>;
+      deviceSpecific?: string[];
+      size?: number | null;
+      archive?: ArrayBuffer;
+    }) {
+      const tree: GitLabTreeItem[] = [];
+      const blobs: Record<string, string> = {};
+      for (const [path, content] of Object.entries(options.remote)) {
+        const id = await calculateGitBlobId(bytes(content));
+        tree.push({ id, name: path.split("/").pop()!, type: "blob", path, mode: "100644" });
+        blobs[id] = content;
+      }
+      const vault = fakeVault(options.localFiles);
+      const client = {
+        ...fakeClient({ tree, blobs, archive: options.archive }),
+        getRepositorySize: vi.fn(async () => options.size ?? null),
+      };
+      const onProgress = vi.fn();
+      const service = new BootstrapService({
+        vault: vault.vault as any,
+        client,
+        deviceSpecific: new DeviceSpecificPaths(".obsidian", options.deviceSpecific ?? []),
+        lowMemory: true,
+        onProgress,
+      });
+      return { ...vault, client, onProgress, service };
+    }
+
+    const manyFiles = Object.fromEntries(Array.from({ length: 150 }, (_, i) => [`deep/folder/${i}.md`, `note ${i}`]));
+
+    it("downloads only what is missing or different, never the archive", async () => {
+      const setup = await lowMemory({
+        remote: {
+          "big/photo.png": "already here",
+          "note.md": "remote",
+          "new/note.md": "new",
+          "empty.md": "",
+          ".obsidian/app.json": "remote settings",
+          ".obsidian/appearance.json": "remote look",
+          ".obsidian/plugins/envoy/main.js": "remote plugin",
+          "file:C:/Users/me/outside.md": "outside",
+        },
+        localFiles: {
+          "big/photo.png": bytes("already here"),
+          "note.md": bytes("local"),
+          ".obsidian/app.json": bytes("local settings"),
+          ".obsidian/appearance.json": bytes("local look"),
+        },
+        deviceSpecific: ["appearance.json"],
+      });
+
+      const result = await setup.service.merge();
+
+      expect(result).toEqual({
+        commitSha: "commit-sha",
+        conflictCopyPaths: ["note (local conflict).md"],
+        settingsChanged: true,
+      });
+      expect(setup.client.downloadArchive).not.toHaveBeenCalled();
+      expect(setup.client.getRawBlob).toHaveBeenCalledTimes(4);
+      expect(setup.read("note.md")).toEqual(bytes("remote"));
+      expect(setup.read("note (local conflict).md")).toEqual(bytes("local"));
+      expect(setup.read("new/note.md")).toEqual(bytes("new"));
+      expect(setup.read("empty.md")).toEqual(bytes(""));
+      expect(setup.read(".obsidian/app.json")).toEqual(bytes("remote settings"));
+      expect(setup.read(".obsidian/appearance.json")).toEqual(bytes("local look"));
+      expect(setup.read("file:C:/Users/me/outside.md")).toBeUndefined();
+      expect(setup.onProgress).toHaveBeenLastCalledWith(4, 4);
+    });
+
+    it("downloads many files one by one when the repository is large or its size is unknown", async () => {
+      for (const size of [500 * 1024 * 1024, null]) {
+        const setup = await lowMemory({ remote: manyFiles, size });
+        let active = 0;
+        let peak = 0;
+        const load = setup.client.getRawBlob.getMockImplementation()!;
+        setup.client.getRawBlob.mockImplementation(async (id: string) => {
+          active += 1;
+          peak = Math.max(peak, active);
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          active -= 1;
+          return await load(id);
+        });
+
+        await setup.service.merge();
+
+        expect(setup.client.downloadArchive).not.toHaveBeenCalled();
+        expect(peak).toBeLessThanOrEqual(3);
+        expect(setup.read("deep/folder/149.md")).toEqual(bytes("note 149"));
+        expect(setup.calls.filter(([name]) => name === "mkdir")).toEqual([["mkdir", "deep"], ["mkdir", "deep/folder"]]);
+      }
+    });
+
+    it("still uses the archive for many files of a small repository", async () => {
+      const setup = await lowMemory({
+        remote: manyFiles,
+        size: 1024 * 1024,
+        archive: await zip([{ path: "root/deep/folder/0.md", content: "note 0" }]),
+      });
+
+      await setup.service.merge();
+
+      expect(setup.client.downloadArchive).toHaveBeenCalledTimes(1);
+      expect(setup.client.getRawBlob).not.toHaveBeenCalled();
+    });
+
+    it("continues where an interrupted download stopped", async () => {
+      const setup = await lowMemory({ remote: manyFiles });
+      const load = setup.client.getRawBlob.getMockImplementation()!;
+      let calls = 0;
+      setup.client.getRawBlob.mockImplementation(async (id: string) => {
+        calls += 1;
+        if (calls === 100) throw new Error("connection lost");
+        return await load(id);
+      });
+
+      await expect(setup.service.merge()).rejects.toThrow("connection lost");
+      const written = setup.calls.filter(([name]) => name === "writeBinary").length;
+      expect(written).toBeGreaterThan(90);
+
+      setup.client.getRawBlob.mockClear();
+      await expect(setup.service.merge()).resolves.toMatchObject({ conflictCopyPaths: [] });
+      expect(setup.client.getRawBlob).toHaveBeenCalledTimes(150 - written);
+    });
+
+    it("rejects symlinks and unsafe paths before writing anything", async () => {
+      for (const change of [{ mode: "120000" }, { path: "../outside.md" }]) {
+        const setup = await lowMemory({ remote: { "a.md": "a", "b.md": "b" } });
+        const tree = await setup.client.getTree();
+        setup.client.getTree.mockResolvedValue([tree[0], { ...tree[1], ...change }]);
+
+        await expect(setup.service.merge()).rejects.toThrow("Unsafe GitLab repository entry");
+        expect(setup.calls).toEqual([]);
+      }
+    });
+  });
+
   it("throws a clear error for empty remote branches", async () => {
     const setup = await fixture({
       branch: { name: "main", can_push: true, commit: { id: "", parent_ids: [] } },

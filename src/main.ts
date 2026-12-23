@@ -1,4 +1,4 @@
-import { Notice, Plugin, setIcon } from "obsidian";
+import { Notice, Platform, Plugin, setIcon } from "obsidian";
 import { DEFAULT_STATE, type GitLabSyncSettings, type PluginData } from "./settings/settings";
 import GitLabSyncSettingsTab from "./settings/settings-tab";
 import Logger from "./logger";
@@ -231,7 +231,7 @@ export default class GitLabGitlessSyncPlugin extends Plugin {
     return count;
   }
 
-  private async makeConnectContext(): Promise<
+  private async makeConnectContext(showProgress?: (message: string) => void): Promise<
     { client: GitLabClient; service: BootstrapService } | null
   > {
     if (!this.isConfigured()) {
@@ -249,6 +249,8 @@ export default class GitLabGitlessSyncPlugin extends Plugin {
       client,
       journal: { suppress: async (operation) => operation() },
       deviceSpecific: new DeviceSpecificPaths(this.app.vault.configDir, this.settings.deviceSpecificPaths),
+      lowMemory: Platform.isMobile,
+      onProgress: (done, total) => showProgress?.(`Downloading from GitLab… ${done} of ${total}`),
     });
     return { client, service };
   }
@@ -295,8 +297,8 @@ export default class GitLabGitlessSyncPlugin extends Plugin {
     }
   }
 
-  async connect(preview: ConnectPreview): Promise<void> {
-    const ctx = await this.makeConnectContext();
+  async connect(preview: ConnectPreview, showProgress?: (message: string) => void): Promise<void> {
+    const ctx = await this.makeConnectContext(showProgress);
     if (!ctx) return;
     try {
       const result =

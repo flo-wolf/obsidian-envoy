@@ -485,8 +485,8 @@ export default class GitLabSyncSettingsTab extends PluginSettingTab {
               this.plugin.settings.projectPath,
               this.plugin.settings.branch,
               preview,
-              async () => {
-                await this.plugin.connect(preview);
+              async (showProgress) => {
+                await this.plugin.connect(preview, showProgress);
                 this.update();
               },
             ).open();

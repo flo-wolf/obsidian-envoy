@@ -112,6 +112,10 @@ export class Notice {
     }
   }
 
+  setMessage(_message: string): this {
+    return this;
+  }
+
   hide() {
     // Do nothing in mock
   }

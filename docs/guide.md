@@ -312,6 +312,9 @@ uploaded. Keep Enclave's settings shared: they hold which folders stay locked.
   executable-bit changes, or multiple remotes.
 - Seeding an empty repository pushes the whole vault in one commit (no chunking), so a very large
   vault is bounded by GitLab's request size limit.
+- Connecting a phone or tablet to a large repository downloads the missing files one by one, within
+  GitLab's rate limits (100 requests a minute on the free plan). Connecting again continues an
+  interrupted download. A single very large file can still exceed the app's memory.
 - Automatic mobile sync depends on OS lifecycle events; background sync can be cut short by the
   system.
 - Plugin runtime files and sync state are local-only and never committed.

@@ -27,6 +27,9 @@ import {
 
 const DEFAULT_MAX_PAYLOAD_BYTES = 250 * 1024 * 1024;
 const DEFAULT_PAYLOAD_WARNING_BYTES = 20 * 1024 * 1024;
+/** GitLab's per-minute limits clear within this time; longer waits are reported instead. */
+const MAX_RATE_LIMIT_WAIT_SECONDS = 90;
+const MAX_RATE_LIMIT_WAITS = 5;
 
 interface RequestUrlResponse {
   status: number;
@@ -132,6 +135,19 @@ export class GitLabClient {
 
   async getProject(): Promise<GitLabProject> {
     return await this.requestJson<GitLabProject>("");
+  }
+
+  /** The size of the repository including its history, or null if GitLab doesn't say. */
+  async getRepositorySize(): Promise<number | null> {
+    try {
+      const project = await this.requestJson<{ statistics?: { repository_size?: number } }>("?statistics=true");
+      return project.statistics?.repository_size ?? null;
+    } catch (error) {
+      if (error instanceof GitLabForbiddenError || error instanceof GitLabNotFoundError) {
+        return null;
+      }
+      throw error;
+    }
   }
 
   async listBranches(): Promise<string[]> {
@@ -300,6 +316,7 @@ export class GitLabClient {
     responseType: "json" | "arrayBuffer",
   ): Promise<{ json: T; arrayBuffer: ArrayBuffer; headers?: Record<string, string> }> {
     let attempt = 0;
+    let rateLimitWaits = 0;
 
     while (true) {
       const method = options.method ?? "GET";
@@ -340,6 +357,19 @@ export class GitLabClient {
       ) {
         await this.sleep(this.initialRetryDelayMs * 2 ** attempt);
         attempt += 1;
+        continue;
+      }
+
+      // Reading is safe to repeat, so sit out GitLab's per-minute limit.
+      const retryAfter = response.status === 429 ? this.parseRetryAfter(response.headers) : null;
+      if (
+        method === "GET" &&
+        retryAfter !== null &&
+        retryAfter <= MAX_RATE_LIMIT_WAIT_SECONDS &&
+        rateLimitWaits < MAX_RATE_LIMIT_WAITS
+      ) {
+        rateLimitWaits += 1;
+        await this.sleep((retryAfter + 1) * 1000);
         continue;
       }
 

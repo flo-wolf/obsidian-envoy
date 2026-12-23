@@ -400,7 +400,7 @@ describe("GitLabClient", () => {
   ])("maps %s responses to typed errors", async (status, ErrorClass) => {
     fake.queue({
       status,
-      headers: { "Retry-After": "7" },
+      headers: { "Retry-After": "3600" },
       json: { message: "GitLab says no" },
     });
 
@@ -411,8 +411,43 @@ describe("GitLabClient", () => {
     expect(error).toBeInstanceOf(ErrorClass);
     expect(error.status).toBe(status);
     if (status === 429) {
-      expect(error.retryAfterSeconds).toBe(7);
+      expect(error.retryAfterSeconds).toBe(3600);
     }
+  });
+
+  it("waits out a short rate limit when reading, but never repeats a commit", async () => {
+    const limited = { status: 429, headers: { "Retry-After": "7" }, json: { message: "slow down" } };
+    const sleep = vi.fn(async () => undefined);
+    const client = new GitLabClient(settings, "token", { sleep });
+
+    fake.queue(limited);
+    fake.queue({ status: 200, json: { name: "main" } });
+    await expect(client.getBranch()).resolves.toEqual({ name: "main" });
+    expect(sleep.mock.calls).toEqual([[8000]]);
+
+    fake.queue(limited);
+    await expect(client.createCommit({ message: "m", actions: [] })).rejects.toBeInstanceOf(GitLabRateLimitError);
+    expect(sleep).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives up after waiting out the rate limit several times", async () => {
+    const sleep = vi.fn(async () => undefined);
+    for (let i = 0; i < 6; i += 1) {
+      fake.queue({ status: 429, headers: { "Retry-After": "1" }, json: {} });
+    }
+
+    await expect(new GitLabClient(settings, "token", { sleep }).getBranch()).rejects.toBeInstanceOf(GitLabRateLimitError);
+    expect(sleep).toHaveBeenCalledTimes(5);
+  });
+
+  it("reads the repository size, or null when GitLab doesn't share it", async () => {
+    const client = new GitLabClient(settings, "token");
+    fake.queue({ status: 200, json: { statistics: { repository_size: 42 } } });
+    await expect(client.getRepositorySize()).resolves.toBe(42);
+    fake.queue({ status: 200, json: {} });
+    await expect(client.getRepositorySize()).resolves.toBeNull();
+    fake.queue({ status: 403, json: {} });
+    await expect(client.getRepositorySize()).resolves.toBeNull();
   });
 
   it("includes the request method and URL when GitLab returns a JSON error message", async () => {

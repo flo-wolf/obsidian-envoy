@@ -13,7 +13,7 @@ export class ConnectConfirmModal extends Modal {
     private readonly projectPath: string,
     private readonly branch: string,
     private readonly preview: ConnectPreview,
-    private readonly onConfirm: () => void | Promise<void>,
+    private readonly onConfirm: (showProgress: (message: string) => void) => void | Promise<void>,
   ) {
     super(app);
   }
@@ -100,7 +100,7 @@ export class ConnectConfirmModal extends Modal {
     this.confirmButton?.setDisabled(true).setButtonText("Connecting…");
     const progress = new Notice("Connecting to GitLab…", 0);
     try {
-      await this.onConfirm();
+      await this.onConfirm((message) => progress.setMessage(message));
     } finally {
       progress.hide();
       this.close();

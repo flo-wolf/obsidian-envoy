@@ -11,6 +11,12 @@ import type { TrackedFile } from "./types";
 const EMPTY_REMOTE_ERROR =
   "The GitLab branch has no commit to import. Create an initial commit in GitLab, then try again.";
 
+/** Up to this many files are always downloaded one by one on low-memory devices. */
+const MAX_SINGLE_DOWNLOADS = 100;
+/** Repositories up to this size may still be downloaded as one archive there. */
+const MAX_LOW_MEMORY_ARCHIVE_BYTES = 20 * 1024 * 1024;
+const PARALLEL_DOWNLOADS = 3;
+
 interface BootstrapVault {
   configDir: string;
   adapter: {
@@ -56,11 +62,20 @@ interface BootstrapJournal {
 
 export interface BootstrapServiceOptions {
   vault: BootstrapVault;
-  client: Pick<GitLabClient, "getBranch" | "getTree" | "getRawBlob" | "downloadArchive">;
+  client: Pick<GitLabClient, "getBranch" | "getTree" | "getRawBlob" | "downloadArchive"> &
+    Partial<Pick<GitLabClient, "getRepositorySize">>;
   journal?: BootstrapJournal;
   pluginId?: string;
   /** Settings files this device keeps: an existing local copy is left as it is. */
   deviceSpecific?: DeviceSpecificPaths;
+  /**
+   * For phones and tablets: a large repository archive doesn't fit in the memory
+   * Obsidian gets there and crashes the app, so download only the files this
+   * vault doesn't have yet, one by one.
+   */
+  lowMemory?: boolean;
+  /** Called while files are downloaded one by one. */
+  onProgress?: (done: number, total: number) => void;
 }
 
 export class BootstrapService {
@@ -73,47 +88,131 @@ export class BootstrapService {
   async merge(): Promise<ConnectMergeResult> {
     const branch = await this.options.client.getBranch();
     const commitSha = this.commitSha(branch);
+    const result: ConnectMergeResult = { commitSha, conflictCopyPaths: [], settingsChanged: false };
+
+    if (this.options.lowMemory) {
+      const missing = await this.missingFiles(commitSha);
+      if (missing.length <= MAX_SINGLE_DOWNLOADS || !(await this.isSmallRepository())) {
+        await this.suppressJournal(() => this.mergeSingleFiles(missing, result));
+        return result;
+      }
+    }
+
     const archive = await this.options.client.downloadArchive(commitSha);
     const operations = await this.readArchive(archive);
-    const conflictCopyPaths: string[] = [];
-    let settingsChanged = false;
-
     await this.suppressJournal(async () => {
       for (const operation of operations) {
         if (operation.directory) {
           await this.ensureFolder(operation.path);
-          continue;
+        } else {
+          await this.mergeFile(operation.path, operation.data, result);
         }
-        if (!(await this.options.vault.adapter.exists(operation.path))) {
-          await this.writeFile(operation.path, operation.data);
-          settingsChanged ||= this.isSettingsPath(operation.path);
-          continue;
-        }
-        if (this.options.deviceSpecific?.matches(operation.path)) {
-          continue; // this device keeps its own
-        }
-        const local = new Uint8Array(
-          await this.options.vault.adapter.readBinary(operation.path),
-        );
-        if (sameBytes(local, operation.data)) {
-          continue; // identical, adopt as-is
-        }
-        if (this.isSettingsPath(operation.path)) {
-          // The vault shares one setup: a copy of this device's settings would
-          // only be clutter that gets pushed, so the repository's version wins.
-          await this.writeFile(operation.path, operation.data);
-          settingsChanged = true;
-          continue;
-        }
-        // differ: remote wins at the path, local preserved as a conflict copy
-        const copyPath = await this.availableConflictCopyPath(operation.path);
-        await this.writeFile(copyPath, local);
-        await this.writeFile(operation.path, operation.data);
-        conflictCopyPaths.push(copyPath);
       }
     });
+    return result;
+  }
 
-    return { commitSha, conflictCopyPaths, settingsChanged };
+  private async mergeFile(path: string, data: Uint8Array, result: ConnectMergeResult): Promise<void> {
+    if (!(await this.options.vault.adapter.exists(path))) {
+      await this.writeFile(path, data);
+      result.settingsChanged ||= this.isSettingsPath(path);
+      return;
+    }
+    if (this.options.deviceSpecific?.matches(path)) {
+      return; // this device keeps its own
+    }
+    const local = new Uint8Array(await this.options.vault.adapter.readBinary(path));
+    if (sameBytes(local, data)) {
+      return; // identical, adopt as-is
+    }
+    if (this.isSettingsPath(path)) {
+      // The vault shares one setup: a copy of this device's settings would
+      // only be clutter that gets pushed, so the repository's version wins.
+      await this.writeFile(path, data);
+      result.settingsChanged = true;
+      return;
+    }
+    // differ: remote wins at the path, local preserved as a conflict copy
+    const copyPath = await this.availableConflictCopyPath(path);
+    await this.writeFile(copyPath, local);
+    await this.writeFile(path, data);
+    result.conflictCopyPaths.push(copyPath);
+  }
+
+  /** The repository's files that this vault doesn't have, or has in another version. */
+  private async missingFiles(commitSha: string): Promise<RemoteFile[]> {
+    const missing: RemoteFile[] = [];
+    for (const item of await this.options.client.getTree(commitSha)) {
+      if (item.type !== "blob") {
+        continue;
+      }
+      const path = normalizePath(item.path);
+      // Same rules as for the archive's entries.
+      if (this.isUnsafeArchivePath(item.path) || this.isUnsafeArchivePath(path) || item.mode === "120000") {
+        throw new Error(`Unsafe GitLab repository entry: ${item.path}`);
+      }
+      if (this.isHardExcluded(path)) {
+        continue;
+      }
+      if (await this.options.vault.adapter.exists(path)) {
+        if (this.options.deviceSpecific?.matches(path)) {
+          continue;
+        }
+        const local = new Uint8Array(await this.options.vault.adapter.readBinary(path));
+        if ((await calculateGitBlobId(local)) === item.id) {
+          continue;
+        }
+      }
+      missing.push({ path, blobId: item.id });
+    }
+    return missing;
+  }
+
+  /** False when the size is unknown, so an archive is only used when it's sure to fit. */
+  private async isSmallRepository(): Promise<boolean> {
+    const size = (await this.options.client.getRepositorySize?.()) ?? null;
+    return size !== null && size <= MAX_LOW_MEMORY_ARCHIVE_BYTES;
+  }
+
+  /**
+   * Downloads and writes `files`, holding only a few in memory at a time. Files
+   * already written stay if this is interrupted, so connecting again continues.
+   */
+  private async mergeSingleFiles(files: RemoteFile[], result: ConnectMergeResult): Promise<void> {
+    let next = 0;
+    let done = 0;
+    let failed = false;
+    // One write at a time: parallel ones could create the same folder twice.
+    let writes: Promise<void> = Promise.resolve();
+
+    const worker = async (): Promise<void> => {
+      while (!failed && next < files.length) {
+        const file = files[next];
+        next += 1;
+        try {
+          const data = await this.options.client.getRawBlob(file.blobId);
+          if (data === null) {
+            throw new Error(`GitLab has no content for ${file.path}`);
+          }
+          const write = writes.then(() => this.mergeFile(file.path, new Uint8Array(data), result));
+          writes = write.catch(() => undefined);
+          await write;
+        } catch (error) {
+          failed = true;
+          throw error;
+        }
+        done += 1;
+        this.options.onProgress?.(done, files.length);
+      }
+    };
+
+    // Wait for every worker, so nothing is still being written when this returns.
+    const outcomes = await Promise.allSettled(Array.from({ length: PARALLEL_DOWNLOADS }, worker));
+    for (const outcome of outcomes) {
+      if (outcome.status === "rejected") {
+        throw outcome.reason;
+      }
+    }
   }
 
   private async availableConflictCopyPath(path: string): Promise<string> {
@@ -374,6 +473,11 @@ export class BootstrapService {
       this.isActivePluginPath(normalized) ||
       isMetadataPath(normalized);
   }
+}
+
+interface RemoteFile {
+  path: string;
+  blobId: string;
 }
 
 interface ArchiveOperation {
