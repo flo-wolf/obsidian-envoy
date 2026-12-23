@@ -210,6 +210,20 @@ describe("BootstrapService", () => {
     expect(setup.read("generated-root/folder/note.md")).toBeUndefined();
   });
 
+  it("skips files from outside the vault that an older version uploaded", async () => {
+    const archive = await zip([
+      { path: "root/file:C:/" },
+      { path: "root/file:C:/Users/me/outside.md", content: "outside" },
+      { path: "root/note.md", content: "hello" },
+    ]);
+    const setup = await fixture({ archive });
+
+    await setup.service.merge();
+
+    expect(setup.read("note.md")).toEqual(bytes("hello"));
+    expect(setup.calls).toEqual([["writeBinary", "note.md"]]);
+  });
+
   it("ignores the generated ZIP root entry before checking materialized symlinks", async () => {
     const archive = await zip([
       {

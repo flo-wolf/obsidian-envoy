@@ -58,6 +58,22 @@ describe("ChangeJournal", () => {
     ]);
   });
 
+  it("never records files opened from outside the vault", async () => {
+    const { store } = fakeStore();
+    const { vault, emit } = fakeVault();
+    const journal = new ChangeJournal({ vault: vault as any, stateStore: store, now: () => 1 });
+
+    journal.start();
+    emit("create", { path: "file:C:/Users/me/outside.md" });
+    emit("modify", { path: "file:/Users/me/outside.md" });
+    emit("delete", { path: "file:/Users/me/gone.md" });
+    emit("rename", { path: "file:/Users/me/new.md" }, "file:/Users/me/old.md");
+    emit("modify", { path: "file notes.md" });
+    await journal.stop();
+
+    expect(journal.list()).toEqual([{ path: "file notes.md", operation: "upsert", recordedAt: 1 }]);
+  });
+
   it("ignores folder events so directories never enter the journal", async () => {
     const { store } = fakeStore();
     const { vault, emit } = fakeVault();

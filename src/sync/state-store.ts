@@ -4,6 +4,7 @@ import {
   DEFAULT_STATE,
   type PluginData,
 } from "../settings/settings";
+import { withoutOutsideFiles } from "./outside-vault";
 
 function cloneDefaultState() {
   return {
@@ -39,13 +40,13 @@ export class StateStore {
 
     return {
       settings,
-      state: {
+      state: withoutOutsideFiles({
         ...cloneDefaultState(),
         ...(raw?.state ?? {}),
         trackedFiles: { ...(raw?.state?.trackedFiles ?? {}) },
         dirtyEntries: { ...(raw?.state?.dirtyEntries ?? {}) },
         schemaVersion: 1,
-      },
+      }),
     };
   }
 

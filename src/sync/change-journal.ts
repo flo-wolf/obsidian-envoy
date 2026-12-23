@@ -1,4 +1,5 @@
 import { normalizePath, type EventRef, type TAbstractFile } from "obsidian";
+import { isOutsideVault } from "./outside-vault";
 import type { StateStore } from "./state-store";
 import type { DirtyEntry, LocalSyncState } from "./types";
 
@@ -149,6 +150,7 @@ export class ChangeJournal {
     const configDir = normalizePath(this.options.vault.configDir);
     const runtimeDir = `${configDir}/plugins/${this.pluginId}/`;
     return (
+      isOutsideVault(path) ||
       path === ".git" ||
       path.startsWith(".git/") ||
       path === `${configDir}/envoy.log` ||

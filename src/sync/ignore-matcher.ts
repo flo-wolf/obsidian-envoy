@@ -1,6 +1,7 @@
 import ignore, { type Ignore } from "ignore";
 import { normalizePath } from "obsidian";
 import type { DeviceSpecificPaths } from "./device-specific";
+import { isOutsideVault } from "./outside-vault";
 import type { TrackedFile } from "./types";
 
 interface VaultAdapter {
@@ -98,6 +99,7 @@ export class IgnoreMatcher {
     const configDir = normalizePath(this.vault.configDir);
     const runtimeDir = `${configDir}/plugins/${this.pluginId}/`;
     return (
+      isOutsideVault(path) ||
       path === ".git" ||
       path.startsWith(".git/") ||
       path === `${configDir}/envoy.log` ||

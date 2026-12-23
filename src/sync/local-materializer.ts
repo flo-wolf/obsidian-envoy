@@ -1,5 +1,6 @@
 import { normalizePath } from "obsidian";
 import type Logger from "../logger";
+import { isOutsideVault } from "./outside-vault";
 import type { StateStore } from "./state-store";
 import type { MaterializeOperation } from "./types";
 
@@ -199,6 +200,7 @@ export class LocalMaterializer {
     const configDir = normalizePath(this.options.vault.configDir);
     const runtimeDir = `${configDir}/plugins/${this.pluginId}/`;
     return (
+      isOutsideVault(path) ||
       path === ".git" ||
       path.startsWith(".git/") ||
       path === `${configDir}/envoy.log` ||

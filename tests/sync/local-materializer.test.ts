@@ -397,6 +397,54 @@ describe("LocalMaterializer", () => {
     expect(data.state.pendingTransaction).toBeNull();
   });
 
+  it("finishes a sync that got stuck on a file from outside the vault", async () => {
+    const outside = "file:C:/Users/me/outside.md";
+    const pending = pendingTransaction();
+    const fixture = materializer({
+      initialData: { state: {
+        initialized: true,
+        lastSyncedCommitSha: "old-sha",
+        trackedFiles: {},
+        dirtyEntries: {
+          "file:/Users/me/queued.md": { path: "file:/Users/me/queued.md", operation: "upsert", recordedAt: 1 },
+        },
+        pendingTransaction: {
+          ...pending,
+          materializeOperations: [
+            { type: "write", path: outside, contentBase64: base64("outside") },
+            ...pending.materializeOperations,
+          ],
+          nextTrackedFiles: {
+            ...pending.nextTrackedFiles,
+            [outside]: { blobId: "outside-blob", mode: "100644", size: 7 },
+          },
+        },
+      } },
+    });
+
+    await expect(fixture.materializer.recoverPendingTransaction()).resolves.toBe(true);
+
+    expect(fixture.vault.adapter.mkdir).not.toHaveBeenCalled();
+    const { state } = await fixture.store.load();
+    expect(state.pendingTransaction).toBeNull();
+    expect(state.lastSyncedCommitSha).toBe("commit-sha");
+    expect(Object.keys(state.trackedFiles)).toEqual(["note.md"]);
+    expect(state.dirtyEntries).toEqual({});
+  });
+
+  it("refuses to write or delete a file outside the vault", async () => {
+    const fixture = materializer({});
+
+    for (const type of ["write", "delete"] as const) {
+      await expect(
+        fixture.materializer.apply([{ type, path: "file:/Users/me/outside.md", contentBase64: base64("x") }]),
+      ).rejects.toThrow("Cannot materialize hard-excluded path");
+    }
+
+    expect(fixture.vault.adapter.writeBinary).not.toHaveBeenCalled();
+    expect(fixture.vault.adapter.remove).not.toHaveBeenCalled();
+  });
+
   it("reports no recovery work when there is no pending transaction", async () => {
     const fixture = materializer({});
 

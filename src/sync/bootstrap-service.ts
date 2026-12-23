@@ -1,5 +1,6 @@
 import { normalizePath } from "obsidian";
 import { BlobReader, type Entry, Uint8ArrayWriter, ZipReader } from "@zip.js/zip.js";
+import { isOutsideVault } from "./outside-vault";
 import { calculateGitBlobId } from "./conflict-resolver";
 import type { DeviceSpecificPaths } from "./device-specific";
 import { IgnoreMatcher } from "./ignore-matcher";
@@ -367,7 +368,8 @@ export class BootstrapService {
 
   private isHardExcluded(path: string): boolean {
     const normalized = normalizePath(path);
-    return normalized === ".git" ||
+    return isOutsideVault(normalized) ||
+      normalized === ".git" ||
       normalized.startsWith(".git/") ||
       this.isActivePluginPath(normalized) ||
       isMetadataPath(normalized);

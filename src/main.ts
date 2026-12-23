@@ -2,6 +2,7 @@ import { Notice, Plugin, setIcon } from "obsidian";
 import { DEFAULT_STATE, type GitLabSyncSettings, type PluginData } from "./settings/settings";
 import GitLabSyncSettingsTab from "./settings/settings-tab";
 import Logger from "./logger";
+import { isOutsideVault } from "./sync/outside-vault";
 import { StateStore } from "./sync/state-store";
 import SyncManager, { type SyncResult, type SyncTrigger } from "./sync/sync-manager";
 import { SyncStatusModal } from "./views/sync-status-modal";
@@ -551,7 +552,14 @@ export default class GitLabGitlessSyncPlugin extends Plugin {
       return;
     }
     for (const name of ["create", "modify", "delete", "rename"] as const) {
-      const ref = vault.on(name, () => this.scheduleEditSync());
+      const ref = vault.on(name, (file) => {
+        // Files opened from outside the vault send the same events, but never sync.
+        const path = (file as { path?: unknown } | undefined)?.path;
+        if (typeof path === "string" && isOutsideVault(path)) {
+          return;
+        }
+        this.scheduleEditSync();
+      });
       this.registerEvent(ref as never);
     }
   }

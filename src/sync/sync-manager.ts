@@ -9,6 +9,7 @@ import type {
   GitLabTreeItem,
 } from "../gitlab/types";
 import type Logger from "../logger";
+import { isOutsideVault } from "./outside-vault";
 import { ChangeJournal } from "./change-journal";
 import { IgnoreMatcher } from "./ignore-matcher";
 import { LocalMaterializer } from "./local-materializer";
@@ -1247,6 +1248,7 @@ export class SyncManager {
     const configDir = normalizePath(vault.configDir);
     const runtimeDir = `${configDir}/plugins/envoy/`;
     return (
+      isOutsideVault(normalized) ||
       normalized === ".git" ||
       normalized.startsWith(".git/") ||
       normalized === `${configDir}/envoy.log` ||

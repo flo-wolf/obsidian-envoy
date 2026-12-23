@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { GitLabConflictError, GitLabNotFoundError } from "../../src/gitlab/errors";
+import { isOutsideVault } from "../../src/sync/outside-vault";
 import { RemoteDiffService } from "../../src/sync/remote-diff";
 import type { GitLabCompareResult, GitLabTreeItem } from "../../src/gitlab/types";
 
@@ -121,6 +122,29 @@ describe("RemoteDiffService", () => {
       },
       usedFallback: true,
     });
+  });
+
+  it("keeps the synced side of a rename to or from an excluded path", async () => {
+    const outside = "file:C:/Users/me/a.md";
+    const renamed = { new_file: false, renamed_file: true, deleted_file: false };
+    const fake = client({
+      diffs: [
+        { old_path: outside, new_path: "a.md", ...renamed },
+        { old_path: "b.md", new_path: outside, ...renamed },
+        { old_path: outside, new_path: outside, new_file: false, renamed_file: false, deleted_file: true },
+      ],
+    });
+
+    const result = await new RemoteDiffService(fake, isOutsideVault).discover({
+      baseSha: "a",
+      remoteSha: "b",
+      baseIndex: {},
+    });
+
+    expect(result.changes).toEqual([
+      { type: "create", path: "a.md" },
+      { type: "delete", path: "b.md" },
+    ]);
   });
 
   it("hard-excludes runtime paths from compare and fallback", async () => {

@@ -35,9 +35,16 @@ export class RemoteDiffService {
       }
       return {
         changes: compare.diffs
-          .filter((diff) => !this.isHardExcluded(diff.new_path) && !this.isHardExcluded(diff.old_path))
+          .filter((diff) => !this.isHardExcluded(diff.new_path) || !this.isHardExcluded(diff.old_path))
           .map((diff) => {
             if (diff.renamed_file) {
+              // A rename to or from an excluded path still changes the side that syncs.
+              if (this.isHardExcluded(diff.old_path)) {
+                return { type: "create", path: diff.new_path };
+              }
+              if (this.isHardExcluded(diff.new_path)) {
+                return { type: "delete", path: diff.old_path };
+              }
               return { type: "rename", oldPath: diff.old_path, newPath: diff.new_path };
             }
             if (diff.deleted_file) {
